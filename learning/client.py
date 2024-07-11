@@ -1,12 +1,13 @@
-import argparse
 import json
+import logging
+import requests
+import time
 import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import Dataset, DataLoader
-import flwr as fl
 from kafka import KafkaConsumer
-import logging
+import flwr as fl
 
 # Setup Logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
@@ -91,11 +92,16 @@ def load_data_from_kafka(topic, batch_size):
 
     data = []
     logger.info(f"Starting to load data from Kafka topic: {topic}")
-    for message in consumer:
-        data.append(json.loads(message.value.decode('utf-8')))
-        if len(data) >= batch_size:
-            break
-    consumer.close()
+    try:
+        for message in consumer:
+            data.append(json.loads(message.value.decode('utf-8')))
+            if len(data) >= batch_size:
+                break
+    except Exception as e:
+        logger.error(f"Error loading data from Kafka topic: {e}")
+    finally:
+        consumer.close()
+
     logger.info(f"Loaded {len(data)} messages from Kafka topic: {topic}")
     return data
 
@@ -107,9 +113,9 @@ def load_pretrained_model(model, path):
         logger.error(f"Failed to load pretrained model: {e}")
     return model
 
-def train_model(model, data):
+def train_model(model, data, flower_client):
     batch_size = 32
-    n_epochs = 10
+    n_epochs = 2  # Train for 2 epochs before sending the model to server
     learning_rate = 0.01
 
     train_dataset = SentimentDataset(data)
@@ -130,8 +136,12 @@ def train_model(model, data):
             optimizer.step()
             running_loss += loss.item()
         logger.info(f"Epoch [{epoch + 1}/{n_epochs}], Loss: {running_loss / len(train_loader):.4f}")
+
+    # Send updated model to server every 2 epochs
+    if flower_client is not None:
+        flower_client.send_model()
+        logger.info("Model sent to server")
     logger.info("Training completed")
-    
     return model
 
 def evaluate_model(model, data_loader):
@@ -151,9 +161,61 @@ def evaluate_model(model, data_loader):
     logger.info(f"Evaluation accuracy: {accuracy:.2%} ({correct}/{total} correct)")
     return accuracy, total
 
+class FlowerClient(fl.client.NumPyClient):
+    def __init__(self, model, train_data, server_address):
+        super(FlowerClient, self).__init__()
+        self.model = model
+        self.train_data = train_data
+        self.server_address = server_address
+
+    def get_parameters(self):
+        return {k: v.cpu().detach().numpy().tolist() for k, v in self.model.state_dict().items()}
+    
+    def set_parameters(self, parameters):
+        params_dict = {k: torch.tensor(v) for k, v in zip(self.model.state_dict().keys(), parameters)}
+        self.model.load_state_dict(params_dict, strict=True)
+
+    def fit(self, parameters, config):
+        self.set_parameters(parameters)
+        train_model(self.model, self.train_data, self)
+        return self.get_parameters(), len(self.train_data), {}
+
+    def evaluate(self, parameters, config):
+        self.set_parameters(parameters)
+        train_loader = DataLoader(SentimentDataset(self.train_data), batch_size=32, shuffle=False, collate_fn=custom_collate_fn)
+        accuracy, total = evaluate_model(self.model, train_loader)
+        return float(accuracy), len(self.train_data), {"accuracy": float(accuracy)}
+
+    def send_model(self):
+        logger.info("Sending model to server...")
+        params_to_send = self.get_parameters()
+        try:
+            endpoint_url = "http://localhost:5001/update_model"
+            max_retries = 3
+
+            for attempt in range(max_retries):
+                try:
+                    response = requests.post(endpoint_url, json=params_to_send)
+                    if response.status_code == 200:
+                        logger.info("Model sent to server successfully")
+                        return True
+                    else:
+                        logger.error(f"Failed to send model to server. Status code: {response.status_code}, response: {response.json()}")
+                except requests.RequestException as e:
+                    logger.error(f"RequestException while sending model to server: {e}")
+
+                delay = 5 * (2 ** attempt)
+                logger.info(f"Retry attempt {attempt + 1}/{max_retries} in {delay} seconds...")
+                time.sleep(delay)
+
+            logger.error("Failed to send model to server after multiple attempts")
+        except Exception as e:
+            logger.error(f"Error sending model to server: {e}")
+        return False
+
 def main(client_id):
     topic = f'client{client_id}-topic-data'
-    batch_size = 1000  # Adjust this based on the desired batch size for Kafka data consumption
+    batch_size = 100  # Adjust this based on the desired batch size for Kafka data consumption
     logger.info(f"Client {client_id} starting data load from topic: {topic}")
     
     # Set the input_dim to the vocab size of the pretrained model
@@ -165,20 +227,27 @@ def main(client_id):
     model = SentimentLSTM(input_dim, hidden_dim, output_dim, n_layers)
     
     # Path to the pre-trained model
-    pretrained_model_path = '/learning/trainedmodel/smodel.pth'  # Update this path
+    pretrained_model_path = '/learning/trainedmodel/smodel.pth'  # Update with your path
     model = load_pretrained_model(model, pretrained_model_path)
     
     if not model:
         logger.error(f"Model could not be loaded for client {client_id}")
         return
     
+    # Flower client setup
+    server_address = 'localhost:8082'  # Replace with your server address
+    flower_client = FlowerClient(model, None, server_address)  # Initialize Flower client with server address
+
     while True:
         data = load_data_from_kafka(topic, batch_size)
         if not data:
             logger.info(f"No more data available for client {client_id} from topic: {topic}")
             break
 
-        model = train_model(model, data)
+        # Update the Flower client with the new data
+        flower_client.train_data = data
+
+        model = train_model(model, data, flower_client)
 
         train_dataset = SentimentDataset(data)
         train_loader = DataLoader(train_dataset, batch_size=32, shuffle=False, collate_fn=custom_collate_fn)
@@ -187,6 +256,7 @@ def main(client_id):
         logger.info(f"Client {client_id}: Batch evaluation accuracy: {accuracy:.2%}")
 
 if __name__ == '__main__':
+    import argparse
     parser = argparse.ArgumentParser(description='Client Script for Federated Learning with Kafka')
     parser.add_argument('--client_id', type=int, required=True, help='Client ID for the federated learning client')
     args = parser.parse_args()
