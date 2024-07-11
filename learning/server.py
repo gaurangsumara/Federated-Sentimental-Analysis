@@ -1,12 +1,26 @@
+import sys
+import os
 from typing import List
-import flwr as fl
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, send_from_directory
 import torch
 import torch.nn as nn
 import pickle
 from transformers import BertTokenizer
 import numpy as np
 from threading import Thread
+import time
+import logging
+from gmodel import main
+# Add the current directory to the Python path
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+
+# Debug prints
+print(f"Current working directory: {os.getcwd()}")
+print(f"Python path: {sys.path}")
+
+
+
+logging.basicConfig(level=logging.INFO)
 
 # Model definition (same as in client.py)
 class SentimentLSTM(nn.Module):
@@ -23,7 +37,6 @@ class SentimentLSTM(nn.Module):
         packed_output, (hidden, cell) = self.lstm(packed_embedded)
         lstm_out, _ = nn.utils.rnn.pad_packed_sequence(packed_output, batch_first=True)
         
-        # Using the last hidden state
         hidden = hidden[-1]  # Get the last layer's hidden state
 
         combined = torch.cat((hidden, tfidf_vector), dim=1)
@@ -34,7 +47,7 @@ class SentimentLSTM(nn.Module):
 app = Flask(__name__)
 
 # Load the TF-IDF vectorizer
-with open("/learning/trainedmodel/vec.pkl", "rb") as f:
+with open("learning/trainedmodel/vec.pkl", "rb") as f:
     tfidf_vectorizer = pickle.load(f)
 
 # Global model variable
@@ -46,9 +59,21 @@ current_iteration = 0
 def home():
     return "/learning/templates/index.html"
 
+@app.route('/dashboard/')
+def dashboard():
+    return send_from_directory('templates', 'index.html')
+
+@app.route('/favicon.ico')
+def favicon():
+    return send_from_directory('static', 'favicon.ico')
+
 @app.route('/predict', methods=['POST'])
 def predict():
     global current_iteration, model_iterations, global_model
+    if global_model is None:
+        logging.error("Global model is not initialized.")
+        return jsonify({"error": "Global model is not initialized."}), 500
+
     data = request.json
     text = data['text']
 
@@ -77,50 +102,42 @@ def predict():
 def get_iterations():
     return jsonify(model_iterations)
 
-def load_global_model(weights):
+@app.errorhandler(404)
+def not_found(e):
+    return jsonify({"error": "Resource not found"}), 404
+@app.route('/update_model', methods=['POST'])
+def update_model():
+    global global_model
+    try:
+        state_dict = request.json
+        # Convert lists back to tensors
+        state_dict = {k: torch.tensor(v) for k, v in state_dict.items()}
+        global_model.load_state_dict(state_dict)
+        return jsonify({"status": "Model updated successfully"}), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
+
+
+def load_global_model():
+    global global_model
     tokenizer = BertTokenizer.from_pretrained('bert-base-uncased')
     input_dim = tokenizer.vocab_size
     model = SentimentLSTM(input_dim, 128, 3, 3)  # Adjust parameters as necessary
-    model.load_state_dict(weights)
-    model.eval()
-    return model
-
-# Flower server strategy
-class CustomStrategy(fl.server.strategy.FedAvg):
-    def aggregate_fit(
-        self, rnd: int, results, failures,
-    ) -> List[np.ndarray]:
-        global global_model
-        aggregated_weights = super().aggregate_fit(rnd, results, failures)
-        if aggregated_weights is not None:
-            state_dict = {k: torch.tensor(v) for k, v in zip(global_model.state_dict().keys(), aggregated_weights)}
-            global_model.load_state_dict(state_dict)
-        return aggregated_weights
-
-def main():
-    global global_model
-    tokenizer = BertTokenizer.from_pretrained('bert-base-uncased')
-    input_dim = tokenizer.vocab_size  
-    global_model = SentimentLSTM(input_dim, 128, 3, 3)  # Ensure this matches the client model
-
-    strategy = CustomStrategy(
-        min_available_clients=2,
-        fraction_fit=0.5,
-        fraction_evaluate=0.5,
-        min_fit_clients=2,
-        min_evaluate_clients=2
-    )
-
-    server_config = fl.server.ServerConfig(num_rounds=3)
-
-    fl.server.start_server(
-        server_address="localhost:8082",
-        strategy=strategy,
-        config=server_config,
-        grpc_max_message_length=1000 * 1024 * 1024,
-    )
+    try:
+        model.load_state_dict(torch.load("/learning/trainedmodel/smodel.pth"))
+        model.eval()
+        logging.info("Global model loaded successfully.")
+        global_model = model
+    except Exception as e:
+        logging.error(f"Error loading global model: {e}")
 
 if __name__ == "__main__":
-    server_thread = Thread(target=main)
-    server_thread.start()
+    flower_thread = Thread(target=main)
+    flower_thread.start()
+
+    # Wait for Flower server to initialize global_model
+    time.sleep(5)  # Wait for 5 seconds to ensure Flower server starts
+    load_global_model()
+
+    # Start Flask server after global_model is initialized
     app.run(host='0.0.0.0', port=5001)
