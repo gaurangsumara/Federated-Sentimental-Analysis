@@ -124,7 +124,7 @@ COPY learning/trainedmodel/vec.pkl /learning/trainedmodel/vec.pkl
 COPY learning/app.py /learning/app.py
 COPY learning/client.py /learning/client.py
 COPY learning/flinkjob.py /learning/flinkjob.py
-COPY learning/global.py /learning/global.py
+COPY learning/gmodel.py /learning/gmodel.py
 COPY learning/KProducer.py /learning/KProducer.py
 COPY learning/predict.py /learning/predict.py
 COPY learning/server.py /learning/server.py
